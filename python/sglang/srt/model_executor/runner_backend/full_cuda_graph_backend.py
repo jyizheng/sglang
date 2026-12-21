@@ -43,6 +43,9 @@ from sglang.srt.model_executor.runner_backend_utils.replay_hooks import (
 from sglang.srt.model_executor.runner_backend_utils.skippable_graph_nodes import (
     SKIPPABLE,
 )
+from sglang.srt.model_executor.runner_backend_utils.swappable_graph_kernels import (
+    SWAPPABLE,
+)
 from sglang.srt.model_executor.runner_utils.pool import (
     GraphPoolPrecarve,
     get_or_create_global_graph_memory_pool,
@@ -247,8 +250,11 @@ class FullCudaGraphBackend(BaseGraphBackend):
             self._reuse_output_buffer = self._output_buffer is not None
         del warmup_output
 
-        # A kept raw graph lets a replay switch captured regions off (SKIPPABLE).
-        keep_graph = SKIPPABLE.keep_graph and SKIPPABLE.supported
+        # A kept raw graph lets a replay switch captured regions off (SKIPPABLE)
+        # or rebind their kernels (SWAPPABLE).
+        skippable = SKIPPABLE.keep_graph and SKIPPABLE.supported
+        swappable = SWAPPABLE.keep_graph and SWAPPABLE.supported
+        keep_graph = skippable or swappable
         graph = (
             torch.cuda.CUDAGraph(keep_graph=True)
             if keep_graph
@@ -272,7 +278,8 @@ class FullCudaGraphBackend(BaseGraphBackend):
         with (
             graph_pool_capture_scope(),
             graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
-            SKIPPABLE.capturing() if keep_graph else nullcontext(),
+            SKIPPABLE.capturing() if skippable else nullcontext(),
+            SWAPPABLE.capturing() if swappable else nullcontext(),
         ):
             self._precarve.mint()
             out = forward_fn()
@@ -311,6 +318,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
     ) -> Any:
         graph = self._graphs[shape_key]
         SKIPPABLE.apply(graph)
+        SWAPPABLE.apply(graph)
         with graph_pool_replay_scope():
             if not has_replay_hooks():
                 graph.replay()
@@ -327,6 +335,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
         sync_graph_pool_reader_events()
         for graph in self._graphs.values():
             SKIPPABLE.forget(graph)
+            SWAPPABLE.forget(graph)
             graph.reset()
         self._graphs.clear()
         self._outputs.clear()
